@@ -1,0 +1,118 @@
+name: Manwha Elite Source Check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/health-check.yml"
+  schedule:
+    - cron: "37 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check priority sources
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/elite-check"
+          cd "$RUNNER_TEMP/elite-check"
+
+          curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/keiyoushi/extensions-source/main/.github/scripts/index.proto \
+            -o index.proto
+
+          python3 -m pip install grpcio-tools==1.76.0
+          python3 -m grpc_tools.protoc -I. --python_out=. index.proto
+
+          python3 <<'PY'
+          import gzip
+          import os
+          import urllib.request
+          import urllib.error
+          from pathlib import Path
+          import index_pb2
+
+          priority = [
+              "Asura Scans", "Kagane", "Atsumaru",
+              "Comix", "Manga Ball", "Flame Comics",
+              "Drake Scans", "Raven Scans",
+              "Genz Toons", "MangaTaro", "AllManga"
+          ]
+
+          def normalize(name):
+              return "".join(c for c in name.lower() if c.isalnum())
+
+          def check(url):
+              if not url.startswith("https://"):
+                  return "Not checked"
+
+              try:
+                  request = urllib.request.Request(
+                      url,
+                      method="GET",
+                      headers={"User-Agent": "Manwha-Elite-HealthCheck/3.0"}
+                  )
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      return f"HTTP {response.status}"
+
+              except urllib.error.HTTPError as error:
+                  return f"HTTP {error.code}"
+
+              except Exception:
+                  return "Unavailable from runner"
+
+          raw = (Path(os.environ["GITHUB_WORKSPACE"]) / "index.pb").read_bytes()
+          if raw.startswith(b"\x1f\x8b"):
+              raw = gzip.decompress(raw)
+
+          index = index_pb2.Index()
+          index.ParseFromString(raw)
+
+          sources = {}
+
+          for ext in index.extensionList.extensions:
+              for src in ext.sources:
+                  if src.language.lower() == "en":
+                      sources[normalize(src.name)] = (ext, src)
+
+          report = [
+              "# Manwha Elite Source Report",
+              "",
+              "| Source | Version | JAR | Website |",
+              "|---|---|---|---|"
+          ]
+
+          for name in priority:
+              entry = sources.get(normalize(name))
+
+              if not entry:
+                  report.append(f"| {name} | Missing | - | - |")
+                  continue
+
+              ext, src = entry
+              jar = check(ext.resources.jarUrl)
+              website = check(src.homeUrl)
+
+              report.append(
+                  f"| {name} | {ext.versionName} | {jar} | {website} |"
+              )
+
+          report.append("")
+          report.append("HTTP reachability only. Reader compatibility is not verified.")
+
+          result = "\n".join(report)
+          print(result)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(result)
+          PY
