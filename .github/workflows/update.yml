@@ -1,4 +1,4 @@
-name: Manwha Elite Auto Update
+name: Manwha Elite Ultimate
 
 on:
   workflow_dispatch:
@@ -6,36 +6,91 @@ on:
     paths:
       - ".github/workflows/update.yml"
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 */2 * * *"
 
 permissions:
   contents: write
+
+concurrency:
+  group: elite-update
+  cancel-in-progress: false
 
 jobs:
   update:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Download Keiyoushi index
+      - name: Build Ultimate index
         run: |
-          curl -fL --retry 3 \
+          set -e
+          mkdir -p "$RUNNER_TEMP/elite"
+          cd "$RUNNER_TEMP/elite"
+
+          curl -fsSL --retry 3 \
             https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb \
-            -o index.pb.tmp
+            -o upstream.pb
 
-          test -s index.pb.tmp
-          mv index.pb.tmp index.pb
+          curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/keiyoushi/extensions-source/main/.github/scripts/index.proto \
+            -o index.proto
 
-      - name: Save updates
+          python3 -m pip install grpcio-tools==1.76.0
+          python3 -m grpc_tools.protoc -I. --python_out=. index.proto
+
+          python3 <<'PY'
+          import gzip
+          import os
+          from pathlib import Path
+          import index_pb2
+
+          raw = Path("upstream.pb").read_bytes()
+          compressed = raw.startswith(b"\x1f\x8b")
+          data = gzip.decompress(raw) if compressed else raw
+
+          index = index_pb2.Index()
+          index.ParseFromString(data)
+
+          extensions = index.extensionList.extensions
+          original = len(extensions)
+
+          for i in reversed(range(original)):
+              ext = extensions[i]
+              english = any(
+                  s.language.lower() in ("en", "all")
+                  or s.language.lower().startswith("en-")
+                  for s in ext.sources
+              )
+              ios = ext.resources.jarUrl.startswith("https://")
+
+              if not (english and ios):
+                  del extensions[i]
+
+          assert len(extensions) >= 100
+          assert index.signingKey == "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2"
+
+          index.name = "Manwha Elite Ultimate"
+          index.badgeLabel = "MEU"
+
+          output = index.SerializeToString()
+          if compressed:
+              output = gzip.compress(output, mtime=0)
+
+          destination = Path(os.environ["GITHUB_WORKSPACE"])
+          (destination / "index.pb").write_bytes(output)
+
+          print(f"Original: {original} extensions")
+          print(f"Ultimate: {len(extensions)} extensions")
+          PY
+
+      - name: Publish Ultimate
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add index.pb
 
           if ! git diff --cached --quiet; then
-            git commit -m "Update Manwha Elite index"
+            git commit -m "Update Manwha Elite Ultimate"
             git push
           fi
